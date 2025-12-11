@@ -4,6 +4,9 @@ import shutil
 import numpy as np
 import argparse
 from tum_rgbd import get_calib
+import sys
+print(sys.path)
+sys.path.append(os.path.dirname(os.path.abspath(__file__)) + "/..")
 from utils import load_config
 
 
