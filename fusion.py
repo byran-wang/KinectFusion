@@ -151,11 +151,11 @@ class TSDFVolumeTorch:
             cam_intr,
             cam_pose,
             obs_weight,
-            self.world_c,
-            self.vox_coords,
-            self.weight_vol,
-            self.tsdf_vol,
-            self.sdf_trunc,
+            self.world_c, # world coordinates grid [h*w*d, 4]
+            self.vox_coords, # voxel coordinates [h*w*d, 3]
+            self.weight_vol, # [h, w, d]
+            self.tsdf_vol, # [h, w, d]
+            self.sdf_trunc, # scaler
             im_h, im_w,
             self.color_vol,
             color_img,
