@@ -6,6 +6,114 @@ import cv2
 import open3d as o3d
 import imageio
 
+# Track whether rerun has been initialized
+_rerun_initialized = False
+
+
+def visualize_tsdf_rerun(tsdf_vol, weight_vol, vol_origin, voxel_size):
+    """Visualize TSDF and weight volumes in Rerun.
+
+    Args:
+        tsdf_vol: TSDF volume tensor [nx, ny, nz]
+        weight_vol: Weight volume tensor [nx, ny, nz]
+        vol_origin: Volume origin in world coordinates [3]
+        voxel_size: Voxel size in meters
+    """
+    import rerun as rr
+
+    global _rerun_initialized
+    global _step_idx
+    if not _rerun_initialized:
+        rr.init("tsdf_integration", spawn=True)
+        rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_DOWN, static=True)
+        _rerun_initialized = True
+        _step_idx = 0
+
+    rr.set_time_sequence("integration_step", _step_idx)
+    _step_idx += 1
+
+    # Get voxels with non-zero weight (observed voxels)
+    weight_np = weight_vol.cpu().numpy()
+    tsdf_np = tsdf_vol.cpu().numpy()
+    origin_np = vol_origin.cpu().numpy() if torch.is_tensor(vol_origin) else np.asarray(vol_origin)
+
+    # Find observed voxels (weight > 0)
+    observed_mask = weight_np > 0
+    if not observed_mask.any():
+        return
+
+    # Get voxel indices
+    vox_indices = np.argwhere(observed_mask)  # [N, 3]
+
+    # Convert to world coordinates
+    positions = origin_np + vox_indices * voxel_size  # [N, 3]
+
+    # Get TSDF values for coloring
+    tsdf_values = tsdf_np[observed_mask]  # [N]
+
+    # Map TSDF to colors: negative (inside) = blue, zero (surface) = white, positive (outside) = red
+    colors = np.zeros((len(tsdf_values), 3), dtype=np.uint8)
+    # Clamp to [-1, 1] for visualization
+    tsdf_clamped = np.clip(tsdf_values, -1, 1)
+    # Negative -> blue, positive -> red
+    colors[:, 0] = ((tsdf_clamped + 1) / 2 * 255).astype(np.uint8)  # Red channel
+    colors[:, 2] = ((1 - tsdf_clamped) / 2 * 255).astype(np.uint8)  # Blue channel
+    colors[:, 1] = (1 - np.abs(tsdf_clamped)) * 255  # Green channel (high near zero)
+
+    # Log as point cloud
+    rr.log("world/tsdf_volume", rr.Points3D(
+        positions=positions,
+        colors=colors,
+        radii=voxel_size * 0.4,
+    ))
+
+    # Also log weight volume as separate visualization
+    weight_values = weight_np[observed_mask]
+    weight_normalized = np.clip(weight_values / (weight_values.max() + 1e-6), 0, 1)
+    weight_colors = (weight_normalized[:, None] * np.array([[255, 255, 0]])).astype(np.uint8)
+
+    rr.log("world/weight_volume", rr.Points3D(
+        positions=positions,
+        colors=weight_colors,
+        radii=voxel_size * 0.3,
+    ))
+
+
+def save_voxels_to_ply(vox_x, vox_y, vox_z, vol_origin, voxel_size, output_path, colors=None):
+    """Save voxel coordinates to a PLY file.
+
+    Args:
+        vox_x, vox_y, vox_z: Voxel indices (torch tensors or numpy arrays)
+        vol_origin: Volume origin in world coordinates [3]
+        voxel_size: Voxel size in meters
+        output_path: Path to save the PLY file
+        colors: Optional RGB colors (N, 3) uint8
+    """
+    import trimesh
+
+    # Convert to numpy
+    if torch.is_tensor(vox_x):
+        vox_x = vox_x.cpu().numpy()
+        vox_y = vox_y.cpu().numpy()
+        vox_z = vox_z.cpu().numpy()
+    if torch.is_tensor(vol_origin):
+        vol_origin = vol_origin.cpu().numpy()
+
+    # Stack voxel indices and convert to world coordinates
+    vox_indices = np.stack([vox_x, vox_y, vox_z], axis=1)  # [N, 3]
+    positions = vol_origin + vox_indices * voxel_size  # [N, 3]
+
+    # Create point cloud
+    if colors is not None:
+        pc = trimesh.PointCloud(positions, colors=colors)
+    else:
+        pc = trimesh.PointCloud(positions)
+
+    # Save
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    pc.export(output_path)
+    print(f"[save_voxels_to_ply] Saved {len(positions)} voxels to {output_path}")
+
 
 def integrate(
         depth_im,
@@ -21,7 +129,17 @@ def integrate(
         im_w,
         color_vol=None,
         color_im=None,
+        # Rerun visualization parameters
+        visualize_rerun=False,
+        vol_origin=None,
+        voxel_size=None,
+        step_idx=0,
+        # Debug PLY output
+        save_debug_ply=False,
+        debug_ply_dir="./debug_voxels",
 ):
+
+
 
     world2cam = torch.inverse(cam_pose)
     cam_c = torch.matmul(world2cam, world_c.transpose(1, 0)).transpose(1, 0).float()  # [nx*ny*nz, 4]
@@ -40,6 +158,14 @@ def integrate(
     valid_vox_z = vox_coords[valid_pix, 2]
     depth_val = depth_im[pix_y[valid_pix], pix_x[valid_pix]]  # [n_valid]
 
+    # Save voxels in frustum with valid depth (before truncation filter)
+    if save_debug_ply and debug_ply_dir is not None and vol_origin is not None and voxel_size is not None:
+        save_voxels_to_ply(
+            valid_vox_x, valid_vox_y, valid_vox_z,
+            vol_origin, voxel_size,
+            os.path.join(debug_ply_dir, f"voxels_in_frustum_step{step_idx:04d}.ply")
+        )
+
     # Integrate tsdf
     depth_diff = depth_val - pix_z[valid_pix]
     dist = torch.clamp(depth_diff / sdf_trunc, max=1)
@@ -48,6 +174,21 @@ def integrate(
     valid_vox_y = valid_vox_y[valid_pts]
     valid_vox_z = valid_vox_z[valid_pts]
     valid_dist = dist[valid_pts]
+
+    # Save voxels after truncation filter (voxels that will be integrated)
+    if save_debug_ply and debug_ply_dir is not None and vol_origin is not None and voxel_size is not None:
+        # Color by TSDF distance: blue (inside) -> white (surface) -> red (outside)
+        dist_np = valid_dist.cpu().numpy()
+        colors = np.zeros((len(dist_np), 3), dtype=np.uint8)
+        colors[:, 0] = ((dist_np + 1) / 2 * 255).astype(np.uint8)  # Red
+        colors[:, 2] = ((1 - dist_np) / 2 * 255).astype(np.uint8)  # Blue
+        colors[:, 1] = ((1 - np.abs(dist_np)) * 255).astype(np.uint8)  # Green
+        save_voxels_to_ply(
+            valid_vox_x, valid_vox_y, valid_vox_z,
+            vol_origin, voxel_size,
+            os.path.join(debug_ply_dir, f"voxels_integrated_step{step_idx:04d}.ply"),
+            colors=colors
+        )
     w_old = weight_vol[valid_vox_x, valid_vox_y, valid_vox_z]
     tsdf_vals = tsdf_vol[valid_vox_x, valid_vox_y, valid_vox_z]
     w_new = w_old + obs_weight
@@ -59,6 +200,11 @@ def integrate(
         new_color = color_im[pix_y[valid_pix], pix_x[valid_pix]]
         new_color = new_color[valid_pts]
         color_vol[valid_vox_x, valid_vox_y, valid_vox_z, :] = (w_old[:, None] * old_color + obs_weight * new_color) / w_new[:, None]
+
+
+    # Visualize TSDF and weight volumes in Rerun
+    if visualize_rerun and vol_origin is not None and voxel_size is not None:
+        visualize_tsdf_rerun(tsdf_vol, weight_vol, vol_origin, voxel_size)
 
     return weight_vol, tsdf_vol, color_vol
 
@@ -128,13 +274,15 @@ class TSDFVolumeTorch:
         return data.float().to(self.device)
 
     @torch.no_grad()
-    def integrate(self, depth_im, cam_intr, cam_pose, obs_weight, color_img=None):
+    def integrate(self, depth_im, cam_intr, cam_pose, obs_weight, color_img=None,
+                  step_idx=0):
         """Integrate an RGB-D frame into the TSDF volume.
         Args:
         depth_im (torch.Tensor): A depth image of shape (H, W).
         cam_intr (torch.Tensor): The camera intrinsics matrix of shape (3, 3).
         cam_pose (torch.Tensor): The camera pose (i.e. extrinsics) of shape (4, 4). T_wc
         obs_weight (float): The weight to assign to the current observation.
+        step_idx (int): Integration step index for Rerun timeline.
         """
 
         cam_pose = self.data_transfer(cam_pose)
@@ -159,6 +307,9 @@ class TSDFVolumeTorch:
             im_h, im_w,
             self.color_vol,
             color_img,
+            vol_origin=self.vol_origin,
+            voxel_size=self.voxel_size,
+            step_idx=step_idx,
         )
         self.weight_vol = weight_vol
         self.tsdf_vol = tsdf_vol
