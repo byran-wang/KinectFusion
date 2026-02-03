@@ -318,10 +318,25 @@ class TSDFVolumeTorch:
     def get_volume(self):
         return self.tsdf_vol, self.weight_vol, self.color_vol
 
-    def get_mesh(self):
+    def get_mesh(self, weight_thresh=5.0):
         """Compute a mesh from the voxel volume using marching cubes.
+
+        Args:
+            weight_thresh: Minimum weight threshold. Voxels with weight below
+                           this value are excluded from the mesh by setting
+                           their TSDF to 1.0 (outside surface).
+            Typical threshold values:                                                                                           
+            - weight_thresh=1 - at least one observation                                                                        
+            - weight_thresh=2 - at least two observations (more reliable)                                                       
+            - weight_thresh=5 - well-observed regions only                             
         """
         tsdf_vol, weight_vol, color_vol = self.get_volume()
+
+        # Mask out low-weight voxels by setting TSDF to 1 (outside surface)
+        if weight_thresh > 0:
+            tsdf_vol = tsdf_vol.clone()
+            tsdf_vol[weight_vol < weight_thresh] = 1.0
+
         verts, faces, norms, vals = measure.marching_cubes(tsdf_vol.cpu().numpy(), level=0)
         verts_ind = np.round(verts).astype(int)
         verts = verts * self.voxel_size + self.vol_origin.cpu().numpy()  # voxel grid coordinates to world coordinates
